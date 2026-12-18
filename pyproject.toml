@@ -38,6 +38,8 @@ databricks = [
     "ibis-framework[databricks]>=10.5.0",
     "databricks-sql-connector>=3.0.0",
 ]
+# Also needs the Microsoft ODBC Driver for SQL Server on the host (msodbcsql18).
+mssql = ["ibis-framework[mssql]>=10.5.0"]
 
 [build-system]
 requires = ["hatchling"]

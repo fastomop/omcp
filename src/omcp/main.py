@@ -11,7 +11,6 @@ import uuid
 import time
 import traceback
 from functools import wraps
-from urllib.parse import quote_plus
 
 # OpenTelemetry context propagation
 from opentelemetry.propagate import extract
@@ -241,7 +240,7 @@ def capture_context(tool_name=None):
 
 # Import with fallback strategy
 try:
-    from omcp.db import OmopDatabase
+    from omcp.db import OmopDatabase, connection_string_from_env
 
     logger.info("Using enhanced OmopDatabase with robust connection handling")
 except ImportError:
@@ -275,42 +274,8 @@ signal.signal(signal.SIGINT, signal_handler)
 
 # Get database configuration
 db_type = os.environ.get("DB_TYPE")
-db_path = os.environ.get("DB_PATH")
 db_read_only = os.environ.get("DB_READ_ONLY", "false").lower() == "true"
-
-if db_type == "duckdb":
-    if db_read_only:
-        # Use read-only mode for DuckDB to prevent file locking issues
-        connection_string = f"duckdb:///{db_path}?access_mode=read_only"
-        logger.info("Using DuckDB in read-only mode to prevent file locking")
-    else:
-        connection_string = f"duckdb:///{db_path}"
-elif db_type == "postgres":
-    connection_string = (
-        f"postgresql://{os.environ.get('DB_USERNAME')}:"
-        f"{os.environ.get('DB_PASSWORD')}@{os.environ.get('DB_HOST')}:"
-        f"{os.environ.get('DB_PORT')}/{os.environ.get('DB_DATABASE')}"
-    )
-elif db_type == "databricks":
-    # Databricks connection string format
-    db_token = os.environ.get("DB_TOKEN")
-    db_host = os.environ.get("DB_HOST")
-    db_http_path = os.environ.get("DB_HTTP_PATH")
-    db_catalog = os.environ.get("DB_CATALOG", "hive_metastore")
-    db_schema = os.environ.get("DB_SCHEMA", "default")
-
-    connection_string = (
-        f"databricks://?server_hostname={quote_plus(db_host)}"
-        f"&http_path={quote_plus(db_http_path)}"
-        f"&access_token={quote_plus(db_token)}"
-        f"&catalog={quote_plus(db_catalog)}"
-        f"&schema={quote_plus(db_schema)}"
-    )
-    logger.info(f"Using Databricks with catalog={db_catalog}, schema={db_schema}")
-else:
-    raise ValueError(
-        "Unsupported DB_TYPE. Must be 'duckdb', 'postgres', or 'databricks'."
-    )
+connection_string = connection_string_from_env()
 
 logger.info(f"Initializing OMCP server with {db_type} database...")
 
@@ -330,12 +295,15 @@ logger.info(f"Using {transport_type.upper()} transport")
 mcp_app = FastMCP(name="OMOP MCP Server")
 
 # Initialize database with robust error handling
+allow_source_values = os.environ.get("ALLOW_SOURCE_VALUE_COLUMNS", "false").lower() == "true"
+
 try:
     db = OmopDatabase(
         connection_string=connection_string,
         cdm_schema=os.environ.get("CDM_SCHEMA", "base"),
         vocab_schema=os.environ.get("VOCAB_SCHEMA", "base"),
         read_only=db_read_only,
+        allow_source_value_columns=allow_source_values,
     )
     logger.info(f"Database initialized successfully (read-only: {db_read_only})")
 except Exception as e:
@@ -367,7 +335,14 @@ def get_information_schema() -> mcp.types.CallToolResult:
         schema_name = db.cdm_schema
         database_type = db.target_dialect
 
-        result = f"Schema: {schema_name}\nDatabase Type: {database_type}"
+        result = f"Schema: {schema_name}\n"
+        if db.vocab_schema and db.vocab_schema != schema_name:
+            result += f"Vocabulary schema (concept, concept_ancestor, ...): {db.vocab_schema}\n"
+        result += (
+            f"Database Type: {database_type}\n"
+            "Write queries in PostgreSQL syntax: they are translated to the "
+            "database's own dialect before they run."
+        )
 
         logger.debug(f"Schema info: {result}")
         return mcp.types.CallToolResult(
@@ -458,7 +433,7 @@ def lookup_drug(term: str, limit: int = 10) -> mcp.types.CallToolResult:
         CSV formatted results with: concept_id, concept_name, concept_code, vocabulary_id, domain_id
     """
     try:
-        schema = db.cdm_schema
+        schema = db.vocab_schema
         # Use parameterized query pattern with LIKE
         query = f"""
         SELECT concept_id, concept_name, concept_code, vocabulary_id, domain_id
@@ -508,7 +483,7 @@ def lookup_condition(term: str, limit: int = 10) -> mcp.types.CallToolResult:
         CSV formatted results with: concept_id, concept_name, concept_code, vocabulary_id, domain_id
     """
     try:
-        schema = db.cdm_schema
+        schema = db.vocab_schema
         # Use parameterized query pattern with LIKE
         query = f"""
         SELECT concept_id, concept_name, concept_code, vocabulary_id, domain_id

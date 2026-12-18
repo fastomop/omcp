@@ -29,6 +29,8 @@ OMOP_TABLES = [
     "episode",
     "episode_event",
     "fact_relationship",
+    "image_occurrence",
+    "image_feature",
     "location",
     "measurement",
     "metadata",

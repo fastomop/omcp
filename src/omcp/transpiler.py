@@ -2,9 +2,11 @@
 Transpile SQL queries from PostgreSQL to Databricks Spark SQL using sqlglot.
 """
 
+from pathlib import Path
+from typing import Optional
+
 import sqlglot
 from sqlglot import exp
-from pathlib import Path
 
 
 def _create_datediff(left: exp.Expression, right: exp.Expression) -> exp.Expression:
@@ -524,8 +526,230 @@ def _transform_date_operations(tree: exp.Expression) -> exp.Expression:
     return tree
 
 
+# --------------------------------------------------------------------------- #
+# PostgreSQL / DuckDB -> SQL Server (T-SQL)
+#
+# sqlglot's generic translation covers LIMIT/TOP, casts, CTEs and most function
+# names. The rules below cover what it leaves behind as invalid T-SQL.
+# --------------------------------------------------------------------------- #
+
+_DATE_TYPES = {
+    exp.DataType.Type.DATE,
+    exp.DataType.Type.DATETIME,
+    exp.DataType.Type.DATETIME2,
+    exp.DataType.Type.TIMESTAMP,
+    exp.DataType.Type.TIMESTAMPTZ,
+    exp.DataType.Type.TIMESTAMPLTZ,
+}
+_DATE_COLUMN_SUFFIXES = ("_date", "_datetime")
+_INTERVAL_UNITS = {
+    "day": "DAY", "days": "DAY", "d": "DAY",
+    "week": "WEEK", "weeks": "WEEK",
+    "month": "MONTH", "months": "MONTH", "mon": "MONTH", "mons": "MONTH",
+    "year": "YEAR", "years": "YEAR", "yr": "YEAR", "yrs": "YEAR",
+    "hour": "HOUR", "hours": "HOUR",
+    "minute": "MINUTE", "minutes": "MINUTE",
+    "second": "SECOND", "seconds": "SECOND",
+}
+
+
+def _looks_like_date(node: exp.Expression) -> bool:
+    """True when the expression is a date or timestamp, as far as the query text tells.
+
+    There is no catalog here, so this goes by casts, date functions and the OMOP
+    naming convention (date columns end in _date or _datetime).
+    """
+    node = _unwrap_paren(node)
+    if isinstance(node, exp.Cast):
+        to_type = node.to
+        return isinstance(to_type, exp.DataType) and to_type.this in _DATE_TYPES
+    if isinstance(node, exp.Column):
+        return node.name.lower().endswith(_DATE_COLUMN_SUFFIXES)
+    if isinstance(node, (exp.CurrentDate, exp.CurrentTimestamp, exp.DateAdd, exp.TsOrDsToDate)):
+        return True
+    if isinstance(node, (exp.Greatest, exp.Least, exp.Min, exp.Max, exp.Coalesce)):
+        args = [node.this, *node.expressions]
+        return any(_looks_like_date(a) for a in args if isinstance(a, exp.Expression))
+    return False
+
+
+def _interval_parts(node: exp.Expression):
+    """(amount expression, T-SQL unit) for an INTERVAL value, else None.
+
+    Handles INTERVAL '30 days', INTERVAL '30' DAY and CAST('30 days' AS INTERVAL).
+    """
+    node = _unwrap_paren(node)
+    amount = unit = None
+    if isinstance(node, exp.Interval):
+        amount, unit = node.this, node.args.get("unit")
+    elif (
+        isinstance(node, exp.Cast)
+        and isinstance(node.to, exp.DataType)
+        and node.to.this == exp.DataType.Type.INTERVAL
+    ):
+        amount = node.this
+    if amount is None:
+        return None
+
+    unit_name = unit.name if unit is not None else None
+    if isinstance(amount, exp.Literal) and amount.is_string:
+        pieces = amount.this.strip().split()
+        if len(pieces) == 2 and unit_name is None:
+            amount, unit_name = exp.Literal.number(pieces[0]), pieces[1]
+        elif len(pieces) == 1:
+            amount = exp.Literal.number(pieces[0])
+        else:
+            return None
+    if not unit_name:
+        return None
+    tsql_unit = _INTERVAL_UNITS.get(unit_name.lower())
+    if tsql_unit is None:
+        return None
+    try:
+        float(amount.name) if isinstance(amount, exp.Literal) else None
+    except ValueError:
+        return None
+    return amount, tsql_unit
+
+
+def _dateadd(date_expr: exp.Expression, amount: exp.Expression, unit: str, negate: bool) -> exp.Expression:
+    if negate:
+        amount = exp.Neg(this=exp.Paren(this=amount.copy()))
+    return exp.DateAdd(this=date_expr.copy(), expression=amount.copy(), unit=exp.var(unit))
+
+
+def _tsql_rewrite_node(node: exp.Expression):
+    """Return a replacement for one node, or None to leave it alone."""
+    # EXTRACT(epoch FROM a - b) / 86400  ->  DATEDIFF(DAY, b, a)
+    if isinstance(node, exp.Div):
+        left, right = _unwrap_paren(node.left), node.right
+        if (
+            isinstance(left, exp.Extract)
+            and str(left.this).upper() == "EPOCH"
+            and isinstance(right, exp.Literal)
+            and right.is_number
+            and right.this in ("86400", "86400.0")
+        ):
+            a, b = _extract_date_operands_from_sub(_unwrap_paren(left.expression))
+            if a is not None:
+                return exp.DateDiff(this=a.copy(), expression=b.copy(), unit=exp.var("DAY"))
+
+    # EXTRACT(epoch FROM a - b)  ->  DATEDIFF(SECOND, b, a)
+    if isinstance(node, exp.Extract) and str(node.this).upper() == "EPOCH":
+        a, b = _extract_date_operands_from_sub(_unwrap_paren(node.expression))
+        if a is not None:
+            return exp.DateDiff(this=a.copy(), expression=b.copy(), unit=exp.var("SECOND"))
+
+    if isinstance(node, (exp.Add, exp.Sub)):
+        left, right = node.left, node.right
+        is_sub = isinstance(node, exp.Sub)
+
+        # date +/- INTERVAL  ->  DATEADD(unit, +/-n, date)
+        interval = _interval_parts(right)
+        if interval:
+            return _dateadd(left, interval[0], interval[1], negate=is_sub)
+        if not is_sub:
+            interval = _interval_parts(left)
+            if interval:
+                return _dateadd(right, interval[0], interval[1], negate=False)
+
+        if _looks_like_date(left):
+            # date - date  ->  DATEDIFF(DAY, right, left)
+            if is_sub and _looks_like_date(right):
+                return exp.DateDiff(
+                    this=_unwrap_timestamp_cast(left).copy(),
+                    expression=_unwrap_timestamp_cast(right).copy(),
+                    unit=exp.var("DAY"),
+                )
+            # date +/- n  ->  DATEADD(DAY, +/-n, date)
+            if isinstance(right, exp.Literal) and right.is_number:
+                return _dateadd(left, right, "DAY", negate=is_sub)
+
+    # a ILIKE b  ->  LOWER(a) LIKE LOWER(b)   (works whatever the column collation)
+    if isinstance(node, exp.ILike):
+        return exp.Like(
+            this=exp.Lower(this=node.this.copy()),
+            expression=exp.Lower(this=node.expression.copy()),
+        )
+
+    # agg(x) FILTER (WHERE cond)  ->  agg(CASE WHEN cond THEN x END)
+    if isinstance(node, exp.Filter):
+        agg = node.this.copy()
+        where = node.expression
+        cond = where.this if isinstance(where, exp.Where) else where
+        target = agg.this
+        distinct = None
+        if isinstance(target, exp.Distinct):
+            distinct, target = target, target.expressions[0]
+        value = exp.Literal.number(1) if target is None or isinstance(target, exp.Star) else target
+        case = exp.Case(ifs=[exp.If(this=cond.copy(), true=value.copy())])
+        if distinct is not None:
+            distinct.set("expressions", [case])
+        else:
+            agg.set("this", case)
+        return agg
+
+    return None
+
+
+def _tsql_expand_group_by_ordinals(tree: exp.Expression) -> None:
+    """GROUP BY 1, 2 is not valid T-SQL: put the select expressions there instead."""
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        if not group:
+            continue
+        projections = select.expressions
+        for item in list(group.expressions):
+            if isinstance(item, exp.Literal) and item.is_int:
+                position = int(item.this)
+                if 1 <= position <= len(projections):
+                    item.replace(projections[position - 1].unalias().copy())
+
+
+def _transform_for_tsql(tree: exp.Expression) -> exp.Expression:
+    """Rewrite PostgreSQL constructs that SQL Server has no direct form for."""
+    # A replacement can contain further matches (nested date arithmetic), so
+    # repeat until a pass changes nothing.
+    for _ in range(20):
+        changed = False
+        for node in list(tree.walk()):
+            if node.parent is None and node is not tree:
+                continue  # already detached by an earlier replacement in this pass
+            replacement = _tsql_rewrite_node(node)
+            if replacement is not None:
+                if node is tree:
+                    tree = replacement
+                else:
+                    node.replace(replacement)
+                changed = True
+                break
+        if not changed:
+            break
+    _tsql_expand_group_by_ordinals(tree)
+    return tree
+
+
+def apply_row_limit(tree: exp.Expression, row_limit: int) -> exp.Expression:
+    """Cap the rows the outermost query returns, inside the query itself.
+
+    Wrapping the query in an outer SELECT ... LIMIT would be simpler, but a
+    query that starts with a CTE cannot be a subquery on SQL Server.
+    """
+    if not isinstance(tree, exp.Query):
+        return tree
+    existing = tree.args.get("limit")
+    if existing is not None:
+        value = existing.expression
+        if isinstance(value, exp.Literal) and value.is_int and int(value.this) <= row_limit:
+            return tree
+    return tree.limit(row_limit)
+
+
 def transpile_query(
-    sql: str, source_dialect: str = "postgres", target_dialect: str = "databricks"
+    sql: str,
+    source_dialect: str = "postgres",
+    target_dialect: str = "databricks",
+    row_limit: Optional[int] = None,
 ) -> str:
     """
     Transpile a SQL query from one dialect to another.
@@ -534,6 +758,7 @@ def transpile_query(
         sql: The SQL query to transpile
         source_dialect: The source SQL dialect (default: "postgres")
         target_dialect: The target SQL dialect (default: "databricks")
+        row_limit: When set, cap the rows of the outermost query at this number
 
     Returns:
         The transpiled SQL query
@@ -542,9 +767,14 @@ def transpile_query(
         # Parse the SQL
         tree = sqlglot.parse_one(sql, read=source_dialect)
 
-        # Apply custom transformations for PostgreSQL -> Databricks
+        # Constructs sqlglot does not translate on its own
         if source_dialect == "postgres" and target_dialect == "databricks":
             tree = _transform_date_operations(tree)
+        elif target_dialect == "tsql" and source_dialect != "tsql":
+            tree = _transform_for_tsql(tree)
+
+        if row_limit is not None:
+            tree = apply_row_limit(tree, row_limit)
 
         # Generate the target dialect SQL
         transpiled = tree.sql(dialect=target_dialect)
